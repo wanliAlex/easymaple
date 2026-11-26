@@ -1,0 +1,35 @@
+$, target=move_tolerance, value=0.03
+
+@, label=Ground
+*, x=0.164, y=0.264, frequency=1, skip=False, adjust=False
+    JumpAttack, direction=right, wait=0.18
+*, x=0.300, y=0.264, frequency=1, skip=False, adjust=False
+    JumpAttack, direction=right, wait=0.18
+*, x=0.435, y=0.264, frequency=1, skip=False, adjust=False
+    JumpAttack, direction=right, wait=0.18
+*, x=0.570, y=0.264, frequency=1, skip=False, adjust=False
+    JumpAttack, direction=right, wait=0.18
+*, x=0.705, y=0.264, frequency=6, skip=False, adjust=False
+    ErdaFountain
+*, x=0.705, y=0.264, frequency=1, skip=False, adjust=False
+    PathOfFionn, horizontal_direction=right, vertical_direction=up, wait=2
+
+*, x=0.827, y=0.136, frequency=6, skip=False, adjust=False
+    SpearOfLight
+*, x=0.827, y=0.136, frequency=1, skip=False, adjust=False
+    Attack, direction=right, wait=0.1
+    Attack, direction=right, wait=0.7
+*, x=0.827, y=0.136, frequency=1, skip=False, adjust=False
+    JumpAttack, direction=left, wait=0.4
+*, x=0.649, y=0.168, frequency=1, skip=False, adjust=False
+    JumpAttack, direction=left, wait=0.18
+*, x=0.519, y=0.168, frequency=1, skip=False, adjust=False
+    JumpAttack, direction=left, wait=0.18
+*, x=0.389, y=0.168, frequency=1, skip=False, adjust=False
+    JumpAttack, direction=left, wait=0.18
+*, x=0.259, y=0.168, frequency=1, skip=False, adjust=False
+    Dash, direction=left, wait=0.5
+*, x=0.164, y=0.168, frequency=1, skip=False, adjust=False
+    Attack, direction=left, wait=0.4
+*, x=0.164, y=0.264, frequency=1, skip=False, adjust=False
+    Attack, direction=left, wait=0.7

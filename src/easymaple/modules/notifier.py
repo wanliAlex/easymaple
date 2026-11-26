@@ -380,7 +380,7 @@ class Notifier:
         session = LieDetectorSession(shadow, settings)
         config.lie_detector_session = session
         config.capture_fast = True      # frames ~2x as often until the game is over
-        self._start_iframe_guard(settings)
+        guard = self._start_iframe_guard(settings)
         try:
             result = LieDetectorPlayer(shadow=shadow, takeover=session.takeover_requested,
                                        expected_box=expected_box()).solve()
@@ -402,6 +402,8 @@ class Notifier:
         if passed:
             banner = "看到 SUCCESS" if result.get("success_seen") else "未见 SUCCESS 字样，但没有进小黑屋"
             _console(f"✅ 测谎仪通过（{banner}；{_solved_by(result)}），继续挂机")
+            if result.get("success_seen"):
+                self._cast_after_success(settings, guard)
             config.enabled = True
         elif result["outcome"] == "no_box":
             _console("测谎仪：未出现游戏窗口（可能误报），继续挂机")
@@ -454,6 +456,34 @@ class Notifier:
         thread = threading.Thread(target=run, daemon=True, name='lie-detector-guard')
         thread.start()
         return thread
+
+    @staticmethod
+    def _cast_after_success(settings, guard=None):
+        """Temporary (Q-World, erel_light): with the i-frame option on, run the
+        command book's optional LieDetectorHyper command (a hyper skill) once
+        the game was passed with the SUCCESS! banner seen.
+
+        Runs on this thread before the routine resumes, so its keys never mix
+        with the routine's; allow_keys() lets them through while
+        config.enabled is still False. The i-frame guard GUARD (a thread, or
+        None) is waited for first. Books without the command are skipped
+        silently.
+        """
+        if not settings.get('iframe'):
+            return
+        bot = getattr(config, 'bot', None)
+        book = getattr(bot, 'command_book', None) or {}
+        hyper = book.get('liedetectorhyper')
+        if hyper is None:
+            return
+        if guard is not None:
+            guard.join(5)
+        _console("测谎仪通过：释放超级技能（LieDetectorHyper）")
+        try:
+            with allow_keys():
+                hyper().main()
+        except Exception as e:
+            log.warning("Lie Detector hyper skill failed: %s", e)
 
     def _alert(self, name, volume=0.75):
         """

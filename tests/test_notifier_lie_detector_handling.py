@@ -379,7 +379,8 @@ def guard_env(env, monkeypatch):
     monkeypatch.setattr(notifier, 'LieDetectorPlayer', SlowPlayer)
     monkeypatch.setattr(config, 'bot', SimpleNamespace(
         module_name='erel_light',
-        command_book={'liedetectorguard': erel_light.LieDetectorGuard}), raising=False)
+        command_book={'liedetectorguard': erel_light.LieDetectorGuard,
+                      'liedetectorhyper': erel_light.LieDetectorHyper}), raising=False)
     FakePlayer.result = {"outcome": "completed", "frames_moved": 500, "reached_track": True}
     return env, keyboard
 
@@ -442,6 +443,62 @@ def test_iframe_guard_skipped_when_the_book_has_none(guard_env, monkeypatch, cap
     assert keyboard.events == []
     assert 'LieDetectorGuard' in capsys.readouterr().out
     assert config.enabled is True, "the game is still solved"
+
+
+# --- Hyper skill after SUCCESS (temporary, Q-World erel_light): LieDetectorHyper ---
+SUCCESS = {"outcome": "completed", "frames_moved": 500, "reached_track": True, "success_seen": True}
+
+
+def test_hyper_pressed_after_success_before_the_routine_resumes(guard_env, monkeypatch):
+    (n, msgs, pings, alerts, _), keyboard = guard_env
+    monkeypatch.setattr(config, 'lie_detector', FakeSettings(True, iframe=True), raising=False)
+    FakePlayer.result = SUCCESS
+    n._handle_lie_detector("进行中")
+    assert keyboard.events == [('delete', False)] * 3 + [('e', False)] * 3, \
+        "i-frame while solving, then E x3 after SUCCESS - all while the routine is still paused"
+    assert config.enabled is True and not msgs and not pings and not alerts
+
+
+def test_no_hyper_without_the_success_banner(guard_env, monkeypatch):
+    """Passed by reaching the track only (no SUCCESS! seen): no hyper."""
+    (n, *_), keyboard = guard_env
+    monkeypatch.setattr(config, 'lie_detector', FakeSettings(True, iframe=True), raising=False)
+    n._handle_lie_detector("进行中")
+    assert [k for k, _ in keyboard.events] == ['delete'] * 3
+    assert config.enabled is True
+
+
+@pytest.mark.parametrize('outcome', ['failed', 'timeout', 'error'])
+def test_no_hyper_when_the_game_was_not_passed(guard_env, monkeypatch, outcome):
+    (n, *_), keyboard = guard_env
+    monkeypatch.setattr(config, 'lie_detector', FakeSettings(True, iframe=True), raising=False)
+    FakePlayer.result = dict(SUCCESS, outcome=outcome)
+    n._handle_lie_detector("进行中")
+    assert 'e' not in [k for k, _ in keyboard.events]
+    assert config.enabled is False
+
+
+def test_hyper_follows_the_iframe_option(guard_env, monkeypatch):
+    (n, *_), keyboard = guard_env
+    monkeypatch.setattr(config, 'lie_detector', FakeSettings(True, iframe=False), raising=False)
+    FakePlayer.result = SUCCESS
+    n._handle_lie_detector("进行中")
+    _join_guard()
+    assert keyboard.events == [] and config.enabled is True
+
+
+def test_hyper_skipped_when_the_book_has_none(guard_env, monkeypatch):
+    """Other classes (e.g. nightlord) have only the guard: no E presses."""
+    (n, *_), keyboard = guard_env
+    from resources.command_books import erel_light
+    monkeypatch.setattr(config, 'bot', SimpleNamespace(
+        module_name='nightlord', command_book={'liedetectorguard': erel_light.LieDetectorGuard}),
+        raising=False)
+    monkeypatch.setattr(config, 'lie_detector', FakeSettings(True, iframe=True), raising=False)
+    FakePlayer.result = SUCCESS
+    n._handle_lie_detector("进行中")
+    assert [k for k, _ in keyboard.events] == ['delete'] * 3
+    assert config.enabled is True
 
 
 def test_allow_keys_is_per_thread_and_only_while_inside(monkeypatch):

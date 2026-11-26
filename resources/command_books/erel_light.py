@@ -5,6 +5,7 @@ import time
 import math
 from src.easymaple.routine.components import Command
 from src.easymaple.common.vkeys import press, key_down, key_up
+from typing import Optional
 
 
 # List of key mappings
@@ -12,15 +13,19 @@ class Key:
     # Movement
     JUMP = 'space'
     ROPE = "s"
+    DASH = "4"
 
     ERDA_FOUNTAIN = "c"
     SPEAR_OF_LIGHT="g"
 
     IFRAME = "delete"           # invincibility skill (LieDetectorGuard)
+    HYPER = "e"                 # hyper skill after a passed Lie Detector (LieDetectorHyper; temporary, Q-World)
 
     SPEAR_OF_LUGH = "1"
     FURY_OF_ROAN = "2"
     STING_OF_ROAN = "3"
+
+    PATH_OF_FIONN = "a"
 
     # PUNCTURE = "1"
     # RAGING_BELOW = "2"
@@ -256,6 +261,16 @@ class LieDetectorGuard(Command):
         press(Key.IFRAME, 3, 0.1, 0.5)
 
 
+class LieDetectorHyper(Command):
+    """Temporary (Q-World): run by the notifier once a Lie Detector was passed
+    with the SUCCESS! banner seen, when 'Cast i-frame while solving' is on -
+    the hyper skill, before the routine resumes. Pressed 3x in case one is
+    eaten."""
+
+    def main(self):
+        press(Key.HYPER, 3, 0.1, 0.5)
+
+
 def ms_sleep(time_ms: int):
     time.sleep(time_ms / 1000)
     return None
@@ -278,3 +293,80 @@ class JumpAttack(Command):
         key_up(self.direction)
         time.sleep(0.4)
         time.sleep(self.wait)
+
+class PathOfFionn(Command):
+    def __init__(self, horizontal_direction=None, vertical_direction=None, wait=0):
+        super().__init__(locals())
+        self.horizontal_direction = horizontal_direction
+        self.vertical_direction = vertical_direction
+        self.wait = float(wait)
+    def main(self):
+        if self.horizontal_direction:
+            key_down(self.horizontal_direction)
+        if self.vertical_direction:
+            key_down(self.vertical_direction)
+        press(Key.PATH_OF_FIONN, 1, 0.1, 0.01)
+        if self.horizontal_direction:
+            key_up(self.horizontal_direction)
+        if self.vertical_direction:
+            key_up(self.vertical_direction)
+
+class Attack(Command):
+    def __init__(self, direction: Optional[str]=None, wait=0.4):
+        super().__init__(locals())
+        if direction is not None:
+            self.direction = settings.validate_horizontal_arrows(direction)
+        self.wait = float(wait)
+    def main(self):
+        if self.direction:
+            press(self.direction, 1, 0.01, 0.01)
+
+        press(Key.SPEAR_OF_LUGH, 2, 0.01, 0.01)
+        key_down(Key.FURY_OF_ROAN)
+        key_down(Key.STING_OF_ROAN)
+        time.sleep(0.01)
+        key_up(Key.FURY_OF_ROAN)
+        key_up(Key.STING_OF_ROAN)
+        time.sleep(self.wait)
+
+class Dash(Command):
+
+    def __init__(self, direction: Optional[str]=None, wait=0.4):
+        super().__init__(locals())
+        if direction is not None:
+            self.direction = settings.validate_horizontal_arrows(direction)
+        self.wait = float(wait)
+
+    def main(self):
+        if self.direction:
+            press(self.direction, 1, 0.01, 0.01)
+
+        press(Key.DASH, 2, 0.01, 0.01)
+        time.sleep(self.wait)
+
+class QworldMap3Jump(Command):
+
+    def __init__(self, wait1=0.5, wait2=0.5):
+        super().__init__(locals())
+        self.wait1 = float(wait1)
+        self.wait2 = float(wait2)
+    def main(self):
+        key_down("left")
+        press(Key.JUMP, n=1, down_time=0.05, up_time=0.05)
+        press(Key.JUMP, n=1, down_time=0.04, up_time=0.05)
+        press(Key.SPEAR_OF_LUGH, 1, 0.01, 0.01)
+        key_down(Key.FURY_OF_ROAN)
+        key_down(Key.STING_OF_ROAN)
+        time.sleep(0.01)
+        key_up(Key.FURY_OF_ROAN)
+        key_up(Key.STING_OF_ROAN)
+        key_up("left")
+
+        key_down("right")
+        time.sleep(self.wait1)
+        press(Key.JUMP, 1, 0.05, 0.1)
+
+        time.sleep(self.wait2)
+        key_up("right")
+
+
