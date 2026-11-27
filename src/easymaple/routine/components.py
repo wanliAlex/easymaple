@@ -112,7 +112,10 @@ def _capture_gray():
 
 
 # Clicks on the Buff Sequence dialog before giving up (then Esc = Cancel).
-BUFF_SEQUENCE_CLICKS = 2
+# The game sometimes misses a click, so each retry holds the button down
+# longer (the last hold repeats) until the dialog is gone.
+BUFF_SEQUENCE_CLICKS = 6
+BUFF_SEQUENCE_HOLDS_S = (0.1, 0.2, 0.3)
 BUFF_SEQUENCE_CLOSE_WAIT_S = 0.6
 
 
@@ -131,10 +134,12 @@ def _use_unapplied_buffs(gray):
     for attempt in range(1, BUFF_SEQUENCE_CLICKS + 1):
         window = getattr(config.capture, 'window', None) or {}
         screen = (window.get('left', 0) + point[0], window.get('top', 0) + point[1])
+        hold = BUFF_SEQUENCE_HOLDS_S[min(attempt, len(BUFF_SEQUENCE_HOLDS_S)) - 1]
         top = 'hidden' if info['top'] is None or not info['lined_up'] else f"{info['top']:.2f}"
         print(f"[~] Buff Sequence dialog (prompt {info['prompt']:.2f}, top {top}); "
-              f"clicking 'Use Unapplied Buffs' (attempt {attempt}/{BUFF_SEQUENCE_CLICKS})")
-        _click_screen(screen)
+              f"clicking 'Use Unapplied Buffs' for {hold:.1f} s "
+              f"(attempt {attempt}/{BUFF_SEQUENCE_CLICKS})")
+        _click_screen(screen, hold=hold)
         time.sleep(BUFF_SEQUENCE_CLOSE_WAIT_S)
         gray = _capture_gray()
         point, info = buff_sequence.find_unapplied_button(gray)
@@ -144,9 +149,10 @@ def _use_unapplied_buffs(gray):
     return False
 
 
-def _click_screen(position):
+def _click_screen(position, hold=0.1):
     """Hover over POSITION (screen pixels) so the game registers the button,
-    click it, then put the cursor back where it was."""
+    click it with the button held down for HOLD s, then put the cursor back
+    where it was."""
     import win32api
     try:
         previous = win32api.GetCursorPos()
@@ -154,8 +160,8 @@ def _click_screen(position):
         previous = None
     win32api.SetCursorPos((int(position[0]), int(position[1])))
     time.sleep(0.15)
-    click((int(position[0]), int(position[1])))
-    time.sleep(0.1)
+    click((int(position[0]), int(position[1])), hold=hold)
+    time.sleep(0.2)
     if previous is not None:
         win32api.SetCursorPos(previous)
 

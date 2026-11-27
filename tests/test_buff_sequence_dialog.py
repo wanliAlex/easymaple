@@ -130,7 +130,7 @@ def test_header_without_prompt_is_not_the_dialog():
 @pytest.fixture
 def popup_env(monkeypatch):
     frames = []
-    clicks, keys = [], []
+    clicks, keys, holds = [], [], []
     capture = SimpleNamespace(frame=None, window={'left': 100, 'top': 50})
 
     def next_frame():
@@ -139,8 +139,9 @@ def popup_env(monkeypatch):
         else:
             capture.frame = frames[0]
 
-    def on_click(position):
+    def on_click(position, hold=None):
         clicks.append(position)
+        holds.append(hold)
         next_frame()                    # the game reacts to the click
 
     monkeypatch.setattr(config, 'capture', capture)
@@ -151,6 +152,7 @@ def popup_env(monkeypatch):
     def start(*sequence):
         frames[:] = list(sequence)
         next_frame()
+    start.holds = holds                 # the hold time of each click
     return start, clicks, keys
 
 
@@ -163,12 +165,36 @@ def test_clicks_use_unapplied_buffs_instead_of_esc(popup_env):
     assert keys == [], 'Esc would Cancel the dialog'
 
 
+def test_keeps_clicking_longer_until_the_dialog_closes(popup_env):
+    """Live (2026-11-27): a click is sometimes not registered and the dialog
+    stays. Click again, holding the button longer, until it is gone."""
+    start, clicks, keys = popup_env
+    start(frame_with(), frame_with(), frame_with(), frame_with(), background())  # closes on click 4
+    components.Component().dismiss_buff_active_popup()
+    assert len(clicks) == 4
+    assert start.holds == [0.1, 0.2, 0.3, 0.3], 'each retry holds the button longer'
+    assert keys == [], 'no Esc (= Cancel) once a click worked'
+
+
 def test_falls_back_to_esc_when_the_click_does_not_close_it(popup_env):
     start, clicks, keys = popup_env
     start(frame_with())                 # stays open whatever we click
     components.Component().dismiss_buff_active_popup()
-    assert len(clicks) == components.BUFF_SEQUENCE_CLICKS
+    assert len(clicks) == components.BUFF_SEQUENCE_CLICKS >= 5
     assert keys == ['esc'], 'previous behaviour as the last resort'
+
+
+def test_click_holds_the_mouse_button_down(monkeypatch):
+    from src.easymaple.common import vkeys
+    events = []
+    monkeypatch.setattr(config, 'enabled', True)
+    monkeypatch.setattr(vkeys.win32api, 'SetCursorPos', lambda pos: events.append(('move', pos)))
+    monkeypatch.setattr(vkeys.win32api, 'mouse_event',
+                        lambda event, x, y, *a: events.append(('down' if event == vkeys.win32con.MOUSEEVENTF_LEFTDOWN
+                                                               else 'up', (x, y))))
+    monkeypatch.setattr(vkeys.time, 'sleep', lambda s: events.append(('sleep', s)))
+    vkeys.click((10, 20), hold=0.2)
+    assert events == [('move', (10, 20)), ('down', (10, 20)), ('sleep', 0.2), ('up', (10, 20))]
 
 
 def test_no_click_while_a_lie_detector_game_owns_the_mouse(popup_env, monkeypatch):
