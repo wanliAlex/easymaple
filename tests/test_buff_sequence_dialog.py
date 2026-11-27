@@ -145,6 +145,7 @@ def popup_env(monkeypatch):
         next_frame()                    # the game reacts to the click
 
     monkeypatch.setattr(config, 'capture', capture)
+    monkeypatch.setattr(config, 'enabled', True)        # the routine is running (pressed the buff)
     monkeypatch.setattr(components, '_click_screen', on_click)
     monkeypatch.setattr(components, 'press', lambda key, *a, **k: keys.append(key))
     monkeypatch.setattr(components, 'BUFF_SEQUENCE_CLOSE_WAIT_S', 0)
@@ -222,3 +223,86 @@ def test_nothing_on_screen_does_nothing(popup_env):
     start(background())
     components.Component().dismiss_buff_active_popup()
     assert clicks == [] and keys == []
+
+
+#################################
+#   Paused routine (Q-World)    #
+#################################
+@pytest.fixture
+def real_input(monkeypatch):
+    """dismiss_buff_active_popup through the REAL vkeys click/press (and
+    their pause gate), down to fake win32api mouse events and keyboard."""
+    from src.easymaple.common import vkeys
+    frames, sent = [], []
+    capture = SimpleNamespace(frame=None, window={'left': 100, 'top': 50})
+
+    def advance():
+        capture.frame = frames.pop(0) if len(frames) > 1 else frames[0]
+
+    def mouse_event(event, x, y, *a):
+        if event == vkeys.win32con.MOUSEEVENTF_LEFTUP:
+            sent.append(('click', (x, y)))
+            advance()                   # the game reacts to the click
+
+    names = {v: k for k, v in vkeys.KEY_MAP.items()}
+    monkeypatch.setattr(vkeys, 'keyboard', SimpleNamespace(
+        press=lambda key: sent.append(('key', names.get(key, key))), release=lambda key: None))
+    monkeypatch.setattr(vkeys.win32api, 'GetCursorPos', lambda: (0, 0))
+    monkeypatch.setattr(vkeys.win32api, 'SetCursorPos', lambda pos: None)
+    monkeypatch.setattr(vkeys.win32api, 'mouse_event', mouse_event)
+    monkeypatch.setattr(components.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(config, 'capture', capture)
+    monkeypatch.setattr(config, 'lie_detector_session', None, raising=False)
+
+    def start(*sequence, enabled=True, qworld=None):
+        monkeypatch.setattr(config, 'enabled', enabled)
+        monkeypatch.setattr(config, 'qworld', qworld, raising=False)
+        frames[:] = list(sequence)
+        advance()
+    return start, sent
+
+
+def qworld_paused(aborted=False):
+    return SimpleNamespace(active=True, _aborted=lambda: aborted)
+
+
+def test_clicks_while_qworld_pauses_the_routine(real_input):
+    """Live (2026-11-27): Q-World saw the lobby and paused the routine
+    (config.enabled False) right after the buff key opened the dialog. vkeys
+    then dropped all 6 clicks and the Esc, and Q-World walked to the portal
+    with the dialog open. Q-World only drives once the bot thread has
+    parked, so this thread's popup input must get through."""
+    from src.easymaple.common import vkeys
+    start, sent = real_input
+    start(frame_with(), background(), enabled=False, qworld=qworld_paused())
+    components.Component().dismiss_buff_active_popup()
+    assert [kind for kind, _ in sent] == ['click'], 'one real click closes it; no Esc'
+    assert_near(sent[0][1], (100 + BUTTON[0], 50 + BUTTON[1]))
+    assert not vkeys.input_allowed(), 'the routine stays paused afterwards'
+
+
+def test_esc_fallback_gets_through_during_a_qworld_pause(real_input):
+    start, sent = real_input
+    start(frame_with(), enabled=False, qworld=qworld_paused())     # never closes
+    components.Component().dismiss_buff_active_popup()
+    assert sent.count(('key', 'esc')) == 1
+    assert len([s for s in sent if s[0] == 'click']) == components.BUFF_SEQUENCE_CLICKS
+
+
+@pytest.mark.parametrize('qworld', [None, qworld_paused(aborted=True)], ids=['F8', 'F8 during Q-World'])
+def test_user_pause_sends_nothing_and_says_so(real_input, capsys, qworld):
+    """Stopped by the user: hands off the mouse - but say so instead of
+    printing six 'clicking' lines for clicks that are never sent."""
+    start, sent = real_input
+    start(frame_with(), enabled=False, qworld=qworld)
+    components.Component().dismiss_buff_active_popup()
+    out = capsys.readouterr().out
+    assert sent == []
+    assert 'paused' in out and 'attempt' not in out
+
+
+def test_running_bot_unchanged(real_input):
+    start, sent = real_input
+    start(frame_with(), background(), enabled=True)
+    components.Component().dismiss_buff_active_popup()
+    assert [kind for kind, _ in sent] == ['click']

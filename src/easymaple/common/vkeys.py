@@ -284,7 +284,9 @@ def allow_keys():
         _override.depth -= 1
 
 
-def _input_allowed():
+def input_allowed():
+    """Whether vkeys sends input from this thread right now (otherwise the
+    gated functions drop it silently)."""
     return config.enabled or getattr(_override, 'depth', 0) > 0
 
 
@@ -292,7 +294,7 @@ def _if_input_allowed(function):
     """Like utils.run_if_enabled, but also honours allow_keys()."""
 
     def helper(*args, **kwargs):
-        if _input_allowed():
+        if input_allowed():
             return function(*args, **kwargs)
     return helper
 

@@ -2,9 +2,10 @@
 
 import math
 import time
+from contextlib import nullcontext
 import cv2
 from src.easymaple.common import config, settings, utils
-from src.easymaple.common.vkeys import click, key_down, key_up, press
+from src.easymaple.common.vkeys import allow_keys, click, input_allowed, key_down, key_up, press
 from src.easymaple.detection import buff_sequence
 
 
@@ -79,25 +80,50 @@ class Component:
         currently not applied ... Please select the buff effect range") is
         answered with 'Use Unapplied Buffs' instead: Esc there means Cancel,
         and the missing buffs would stay off. Esc only if clicking fails.
+
+        Also while a Q-World re-entry has paused the routine: see
+        :func:`_popup_input`.
         """
-        gray = _capture_gray()
-        if gray is None:
-            return
-        if _use_unapplied_buffs(gray):
-            return
-        gray = _capture_gray()
-        if gray is None:
-            return
-        for idx, template in enumerate(BUFF_ACTIVE_POPUP_TEMPLATES):
-            try:
-                result = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
-                score = float(result.max())
-            except cv2.error:
-                continue
-            if score >= threshold:
-                print(f'[~] Buff-active popup tpl{idx} detected (score={score:.3f}); pressing Esc')
-                press('esc', 1)
+        with _popup_input():
+            gray = _capture_gray()
+            if gray is None:
                 return
+            if _use_unapplied_buffs(gray):
+                return
+            gray = _capture_gray()
+            if gray is None:
+                return
+            for idx, template in enumerate(BUFF_ACTIVE_POPUP_TEMPLATES):
+                try:
+                    result = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
+                    score = float(result.max())
+                except cv2.error:
+                    continue
+                if score >= threshold:
+                    if not input_allowed():
+                        print(f'[!] Buff-active popup tpl{idx} detected (score={score:.3f}), '
+                              f'but the bot is paused: Esc not sent')
+                        return
+                    print(f'[~] Buff-active popup tpl{idx} detected (score={score:.3f}); pressing Esc')
+                    press('esc', 1)
+                    return
+
+
+def _popup_input():
+    """Let this thread's popup clicks/Esc through while a Q-World re-entry
+    has paused the routine.
+
+    Q-World pauses (config.enabled False) the moment it sees the lobby, which
+    can fall between a buff key and its popup: vkeys then dropped every click
+    and the Esc, and Q-World walked to the portal with the Buff Sequence
+    dialog still open (2026-11-27). Q-World only drives the character once
+    the bot thread has parked, i.e. after this handler returns, so the two
+    never overlap. A user stop (F8, which also aborts Q-World) still wins.
+    """
+    qworld = getattr(config, 'qworld', None)
+    if qworld is not None and getattr(qworld, 'active', False) and not qworld._aborted():
+        return allow_keys()
+    return nullcontext()
 
 
 def _capture_gray():
@@ -130,6 +156,12 @@ def _use_unapplied_buffs(gray):
         # solver owns the mouse, don't fight it for the cursor. Esc closes the
         # dialog; the next auto-buff retries.
         print("[~] Buff Sequence dialog during a Lie Detector game; Esc instead of clicking")
+        return False
+    if not input_allowed():
+        # vkeys would drop the clicks silently: say so rather than log clicks
+        # that never happen.
+        print(f"[!] Buff Sequence dialog (prompt {info['prompt']:.2f}), but the bot is paused: "
+              f"'Use Unapplied Buffs' not clicked")
         return False
     for attempt in range(1, BUFF_SEQUENCE_CLICKS + 1):
         window = getattr(config.capture, 'window', None) or {}
