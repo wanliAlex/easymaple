@@ -469,7 +469,7 @@ class QWorldReentry:
 
     def _recover(self, manual, was_enabled):
         attempts = 0
-        entered = self._left_farm       # through the portal before a Lie Detector stopped us
+        entered = self._left_farm and not manual     # through the portal before a Lie Detector stopped us
         while True:
             self._set_status('waiting for the screen')
             state = self._wait_for_settled_screen()

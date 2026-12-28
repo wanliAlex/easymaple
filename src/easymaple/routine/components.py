@@ -164,6 +164,13 @@ def _use_unapplied_buffs(gray):
               f"'Use Unapplied Buffs' not clicked")
         return False
     for attempt in range(1, BUFF_SEQUENCE_CLICKS + 1):
+        # The retries take seconds: look again who the mouse belongs to.
+        if getattr(config, 'lie_detector_session', None) is not None:
+            print("[~] Lie Detector game started; Esc instead of more clicks")
+            return False
+        if _stopped_by_user():
+            print("[!] Bot stopped; leaving the Buff Sequence dialog alone")
+            return True
         window = getattr(config.capture, 'window', None) or {}
         screen = (window.get('left', 0) + point[0], window.get('top', 0) + point[1])
         hold = BUFF_SEQUENCE_HOLDS_S[min(attempt, len(BUFF_SEQUENCE_HOLDS_S)) - 1]
@@ -179,6 +186,14 @@ def _use_unapplied_buffs(gray):
             return True
     print("[!] Buff Sequence dialog did not close after clicking; falling back to Esc")
     return False
+
+
+def _stopped_by_user():
+    """The bot was stopped with F8, also when that aborted a Q-World re-entry
+    (allow_keys() would still let this thread's input through)."""
+    if config.enabled:
+        return False
+    return not input_allowed() or bool(getattr(getattr(config, 'qworld', None), '_user_abort', False))
 
 
 def _click_screen(position, hold=0.1):

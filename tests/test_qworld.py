@@ -633,3 +633,15 @@ def test_reentry_after_the_game_starts_the_routine_over(world_env):
     world.set_sequence([(None, 'farm')])
     assert h.run('Lie Detector over') == RESUMED
     assert config.routine.index == 0 and config.enabled is True
+
+
+def test_manual_test_after_an_interrupted_reentry_does_not_start_the_bot(world_env, monkeypatch):
+    """The game was not passed, so the re-entry was never continued."""
+    make, _, _ = world_env
+    h, world = make([(None, 'lobby')], can_walk=False)
+    _watch_for(world, h, when=lambda: 'right' in world.presses)
+    assert h.run('lobby minimap on screen') == ABORTED
+    world.set_sequence([(None, 'farm')])
+    monkeypatch.setattr(config, 'enabled', False)
+    assert h.run('manual test', manual=True) == RESUMED
+    assert config.enabled is False and config.routine.index == 5 and h.reentries == 0

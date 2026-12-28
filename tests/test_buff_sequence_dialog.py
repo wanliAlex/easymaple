@@ -306,3 +306,32 @@ def test_running_bot_unchanged(real_input):
     start(frame_with(), background(), enabled=True)
     components.Component().dismiss_buff_active_popup()
     assert [kind for kind, _ in sent] == ['click']
+
+
+@pytest.mark.parametrize('who', ['lie detector', 'F8', 'F8 during Q-World'])
+def test_retries_stop_when_someone_else_needs_the_mouse(real_input, monkeypatch, who):
+    """The retries take up to ~7 s: a Lie Detector game or an F8 in the middle
+    of them must end them, cursor moves included."""
+    from src.easymaple.common import vkeys
+    start, sent = real_input
+    in_qworld = who == 'F8 during Q-World'
+    qworld = SimpleNamespace(active=True, _aborted=lambda: False, _user_abort=False) if in_qworld else None
+    start(frame_with(), enabled=not in_qworld, qworld=qworld)       # never closes
+    moves = []
+    monkeypatch.setattr(vkeys.win32api, 'SetCursorPos', moves.append)
+
+    def sleep(seconds):
+        if seconds != components.BUFF_SEQUENCE_CLOSE_WAIT_S or moves[-1] == 'stop':
+            return
+        moves.append('stop')                                        # after the first click
+        if who == 'lie detector':
+            config.lie_detector_session = object()
+        else:
+            config.enabled = False
+        if in_qworld:
+            qworld.active, qworld._user_abort = False, True
+    monkeypatch.setattr(components.time, 'sleep', sleep)
+    components.Component().dismiss_buff_active_popup()
+    assert len([s for s in sent if s[0] == 'click']) == 1
+    assert moves[-1] == 'stop', 'the cursor is left alone'
+    assert (('key', 'esc') in sent) == (who == 'lie detector')
