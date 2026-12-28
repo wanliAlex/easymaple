@@ -22,6 +22,10 @@ The lobby is recognised by matching a saved picture of its minimap
 it with a fresh capture). The farm map is the minimap that was on screen
 when the bot was last started with F8.
 
+A Lie Detector has priority: a watch thread looks for one during a re-entry
+and stops it (outcome ABORTED, see :meth:`QWorldReentry.take_lie_detector`);
+the notifier plays the game, then starts the re-entry again.
+
 Keys go through ``vkeys`` like every command book, and ``vkeys.key_down`` /
 ``press`` only send anything while ``config.enabled`` is True. So the walk
 into the portal parks the bot thread (it idles while :attr:`active`) and turns
@@ -187,6 +191,7 @@ class QWorldReentry:
 
     # Timings (class attributes so tests can shrink them)
     POLL_S = 0.25                   # screen polling period while handling
+    WATCH_S = 0.25                  # how often to look for a Lie Detector meanwhile
     PAUSE_SETTLE_S = 1.0            # let the bot's in-flight command finish
     PARK_TIMEOUT_S = 20             # the bot thread must be idle before we drive
     SCREEN_TIMEOUT_S = 60           # black/unknown this long => alarm
@@ -226,6 +231,10 @@ class QWorldReentry:
         self.status = 'idle'
         self.reentries = 0
         self._abort = threading.Event()
+        self._user_abort = False        # the abort came from F8
+        self._watch_stop = threading.Event()
+        self._lie_detector = None       # phase of the Lie Detector that stopped run()
+        self._left_farm = False         # stopped by one after the lobby was seen
         self._run_lock = threading.Lock()
         self._lobby_cache = (None, None, None)     # (path, mtime, image)
         self._black_since = None
@@ -298,6 +307,7 @@ class QWorldReentry:
     def on_bot_enabled(self):
         """Remember the farm minimap. Called by the F8 handler right after it
         recalibrated, just before the routine starts."""
+        self._left_farm = False
         self._black_since = None
         self._farm_misses = 0
         self._last_map_check = 0.0
@@ -313,7 +323,28 @@ class QWorldReentry:
 
     def abort(self):
         """Stop an in-progress re-entry (F8). The bot stays paused."""
+        self._user_abort = True
         self._abort.set()
+
+    def take_lie_detector(self):
+        """The phase of the Lie Detector that interrupted the last run (once),
+        or None. The caller must handle the game."""
+        phase, self._lie_detector = self._lie_detector, None
+        return phase
+
+    def _watch_lie_detector(self, watch):
+        """Thread, for the duration of a run: stop it when a game starts."""
+        while not self._watch_stop.wait(self.WATCH_S):
+            try:
+                frame = getattr(config.capture, 'frame', None)
+                phase = None if frame is None else watch(to_gray(frame))
+            except Exception as e:
+                log.warning('Q-World: Lie Detector watch failed: %s', e)
+                continue
+            if phase:
+                self._lie_detector = phase
+                self._abort.set()
+                return
 
     def status_text(self):
         if self.active:
@@ -389,7 +420,16 @@ class QWorldReentry:
         if not self._run_lock.acquire(blocking=False):
             return BUSY
         self.active = True                      # parks the bot thread
+        self._user_abort = False
+        self._lie_detector = None
         self._abort.clear()
+        self._watch_stop.clear()
+        watcher = None
+        watch = getattr(self.notifier, 'watch_lie_detector', None)
+        if watch is not None and not manual:    # (manual: on the GUI's thread, nobody to hand it to)
+            watcher = threading.Thread(target=self._watch_lie_detector, args=(watch,),
+                                       daemon=True, name='qworld-ld-watch')
+            watcher.start()
         was_enabled = config.enabled
         config.enabled = False                  # stop the current routine command
         bot = getattr(config, 'bot', None)
@@ -407,6 +447,9 @@ class QWorldReentry:
             self._release_keys()
             outcome = self._fail(f'程序出错（{e}）')
         finally:
+            self._watch_stop.set()
+            if watcher is not None:
+                watcher.join(5)
             self._release_keys()
             self.active = False
             self.status = 'idle'
@@ -414,13 +457,19 @@ class QWorldReentry:
             self._farm_misses = 0
             self._last_map_check = time.time()
             self._run_lock.release()
-        if outcome == ABORTED:
+        if self._user_abort or outcome == FAILED:
+            self._lie_detector = None           # a human is taking over
+        if self._lie_detector is not None:
+            print('[~] Q-World: Lie Detector - re-entry interrupted, the game goes first')
+        else:
+            self._left_farm = False
+        if outcome == ABORTED and self._lie_detector is None:
             print('[!] Q-World: re-entry aborted - bot stays paused')
         return outcome
 
     def _recover(self, manual, was_enabled):
         attempts = 0
-        entered = False
+        entered = self._left_farm       # through the portal before a Lie Detector stopped us
         while True:
             self._set_status('waiting for the screen')
             state = self._wait_for_settled_screen()
@@ -431,10 +480,13 @@ class QWorldReentry:
                 return self._resume(state, entered, manual, was_enabled)
 
             if state == LOBBY:
+                self._left_farm = True
                 attempts += 1
                 if attempts > self.MAX_PORTAL_ATTEMPTS:
                     return self._fail(f'试了 {self.MAX_PORTAL_ATTEMPTS} 次传送门还在大厅')
                 if not self._wait_bot_parked():
+                    if self._aborted():
+                        return ABORTED
                     return self._fail('机器人线程没有停下来，不能安全地走向传送门')
                 if self._enter_portal(attempts):
                     entered = True
@@ -599,6 +651,8 @@ class QWorldReentry:
             config.enabled = was_enabled
             return RESUMED
         if not self._recalibrate():
+            if self._aborted():
+                return ABORTED
             return self._fail('回到练级地图后小地图校准失败')
 
         sample = getattr(config.capture, 'minimap_sample', None)
@@ -631,6 +685,7 @@ class QWorldReentry:
 
     def _fail(self, reason):
         """Give up: stay paused, tell Discord and sound the siren (blocks until F8)."""
+        self._watch_stop.set()
         config.enabled = False
         self._set_status('FAILED')
         msg = f'Q-World 自动重进失败：{reason}，机器人已暂停，请手动处理'

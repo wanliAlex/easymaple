@@ -10,6 +10,9 @@ The routing contract (user-specified):
 * Either way a training clip is recorded. The blocking `_alert` siren loop is
   only used on the disabled path, never by the auto-solver.
 """
+from types import SimpleNamespace
+
+import numpy as np
 import pytest
 
 from src.easymaple.common import config
@@ -529,3 +532,87 @@ def test_allow_keys_is_per_thread_and_only_while_inside(monkeypatch):
     assert other == [1]
     assert [k for k, _ in keyboard.events] == ['delete', 'up'], \
         "only this thread, only inside allow_keys()"
+
+# --- Q-World kick around a Lie Detector -------------------------------------
+BLACK_FRAME = np.zeros((100, 100), np.uint8)
+MAP_FRAME = np.full((100, 100), 120, np.uint8)
+
+
+@pytest.fixture
+def kick(env, monkeypatch):
+    """Real arrays as frames ('map', 'notice', 'game', 'black'), so the
+    black-screen test sees them too."""
+    n = env[0]
+    n.lie_detector_counter = 1
+    handled, state = [], {'passed': True}
+
+    def handle(phase):
+        handled.append(phase)
+        config.enabled = state['passed']
+    monkeypatch.setattr(n, '_handle_lie_detector', handle, raising=False)
+    clock = [1000.0]
+    monkeypatch.setattr(notifier.time, 'time', lambda: clock[0])
+    frames = {'notice': MAP_FRAME + 1, 'game': MAP_FRAME + 2, 'map': MAP_FRAME, 'black': BLACK_FRAME}
+
+    def score(frame, template):
+        want = 'game' if template is notifier.LIE_DETECTOR_PROGRESS_TEMPLATE else 'notice'
+        return 0.99 if frame is frames[want] else 0.2
+    monkeypatch.setattr(notifier.utils, 'match_score', score)
+    monkeypatch.setattr(config, 'lie_detector', FakeSettings(True), raising=False)
+
+    def watch(name, dt=0.25):
+        clock[0] += dt
+        return n.watch_lie_detector(frames[name])
+    return n, handled, state, watch, frames, clock
+
+
+def test_notice_up_when_the_map_goes_black_starts_the_solver(kick):
+    """The solver then waits for the game window through the black screen."""
+    n, handled, _, _, frames, clock = kick
+    assert n._check_lie_detector(frames['notice']) == 'notice'
+    clock[0] += 0.05
+    assert n._check_lie_detector(frames['black']) == 'game' and handled == ['开始']
+
+
+def test_watch_waits_for_the_game_not_the_notice(kick):
+    """Re-entry goes on during the ~10 s notice, also through a black screen."""
+    watch = kick[3]
+    seen = [watch(f) for f in ['map', 'notice', 'notice'] + ['black'] * 12 + ['notice']]
+    assert seen == [None] * 16
+    assert watch('map') == '开始'
+
+
+def test_watch_sees_a_game_without_a_notice_and_one_opening_in_the_black(kick):
+    watch = kick[3]
+    assert watch('game') == '进行中'
+    assert watch('notice') is None
+    assert [watch('black') for _ in range(12)] == [None] * 12
+    assert watch('map') == '开始'
+
+
+def test_watch_alerts_humans_at_the_notice(kick, monkeypatch):
+    monkeypatch.setattr(config, 'lie_detector', FakeSettings(False), raising=False)
+    assert kick[3]('notice') == '准备阶段'
+
+
+def test_watch_ignores_the_banner_of_the_game_just_played(kick):
+    kick[0].lie_detector_counter = -500
+    assert kick[3]('game') is None
+
+
+@pytest.mark.parametrize('passed', [True, False])
+def test_game_during_reentry_is_played_then_reentry_goes_on(kick, passed):
+    n, handled, state, _, frames, _ = kick
+    state['passed'] = passed
+    runs, phases = [], ['进行中']
+    n.qworld = SimpleNamespace(
+        active=False, enabled=lambda: True, poll=lambda g: True,
+        take_lie_detector=lambda: phases.pop() if phases else None,
+        run=lambda reason: runs.append((list(handled), n.lie_detector_counter)))
+    assert n._check_map_change(frames['map']) is True
+    assert handled == ['进行中']
+    assert n.lie_detector_counter < 0, 'cooldown, as after any game'
+    if passed:
+        assert len(runs) == 1 and runs[0][0] == ['进行中'] and runs[0][1] < 0
+    else:
+        assert not runs, 'not passed: the bot stays paused'
