@@ -562,3 +562,86 @@ def test_f8_during_reentry_aborts_instead_of_starting_the_bot(monkeypatch):
     monkeypatch.setattr(listener.time, 'sleep', lambda s: None)
     listener.Listener.toggle_enabled()
     assert aborted and config.enabled is False
+
+
+#################################
+#   Lie Detector during a kick  #
+#################################
+def _watch_for(world, h, phase='进行中', when=None):
+    """Give the notifier stand-in a Lie Detector watch that fires once
+    ``when()`` is true."""
+    h.WATCH_S = 0.01
+    h.notifier.watch_lie_detector = lambda g: phase if when() else None
+
+
+def test_lie_detector_during_the_walk_stops_it_at_once(world_env):
+    make, msgs, alerts = world_env
+    h, world = make([(None, 'lobby')], can_walk=False)
+    _watch_for(world, h, when=lambda: 'right' in world.presses)
+    t0 = time.time()
+    assert h.run('lobby minimap on screen') == ABORTED
+    assert time.time() - t0 < 2, 'the countdown is short: stop promptly'
+    assert h.take_lie_detector() == '进行中'
+    assert h.take_lie_detector() is None, 'handed over once'
+    n = len(world.presses)
+    time.sleep(0.1)
+    assert len(world.presses) == n and not world.held, 'hands off the keyboard'
+    assert config.enabled is False and not h.active
+    assert not msgs and not alerts, 'not a failure'
+
+
+@pytest.mark.parametrize('where', ['screen', 'parked', 'recalibrate', 'settle'])
+def test_lie_detector_interrupts_every_wait_without_an_alarm(world_env, where):
+    make, msgs, alerts = world_env
+    seq = {'screen': 'black', 'parked': 'lobby'}.get(where, 'farm')
+    h, world = make([(None, seq)], parked=where != 'parked')
+    h.PARK_TIMEOUT_S = h.SCREEN_TIMEOUT_S = 5
+    t0 = time.time()
+    if where == 'recalibrate':
+        def never():
+            t_end = time.time() + 3
+            while not h._aborted() and time.time() < t_end:
+                time.sleep(0.01)
+            return False
+        h._recalibrate = never
+    if where == 'settle':
+        h.RESUME_SETTLE_S = 5
+    _watch_for(world, h, when=lambda: time.time() - t0 > 0.3)
+    assert h.run('black screen') == ABORTED
+    assert time.time() - t0 < 2
+    assert h.take_lie_detector() == '进行中'
+    assert not msgs and not alerts and config.enabled is False
+
+
+def test_f8_wins_over_a_lie_detector_seen_at_the_same_time(world_env):
+    make, _, _ = world_env
+    h, world = make([(None, 'lobby')], can_walk=False)
+    _watch_for(world, h, when=lambda: h._user_abort)
+    threading.Timer(0.3, h.abort).start()
+    assert h.run('lobby minimap on screen') == ABORTED
+    assert h.take_lie_detector() is None and config.enabled is False
+
+
+def test_reentry_after_the_game_starts_the_routine_over(world_env):
+    """Interrupted in the lobby, the portal already taken: the next pass finds
+    the farm map and still knows it is a new run."""
+    make, _, _ = world_env
+    h, world = make([(None, 'lobby')], can_walk=False)
+    _watch_for(world, h, when=lambda: 'right' in world.presses)
+    assert h.run('lobby minimap on screen') == ABORTED
+    h.notifier.watch_lie_detector = lambda g: None
+    world.set_sequence([(None, 'farm')])
+    assert h.run('Lie Detector over') == RESUMED
+    assert config.routine.index == 0 and config.enabled is True
+
+
+def test_manual_test_after_an_interrupted_reentry_does_not_start_the_bot(world_env, monkeypatch):
+    """The game was not passed, so the re-entry was never continued."""
+    make, _, _ = world_env
+    h, world = make([(None, 'lobby')], can_walk=False)
+    _watch_for(world, h, when=lambda: 'right' in world.presses)
+    assert h.run('lobby minimap on screen') == ABORTED
+    world.set_sequence([(None, 'farm')])
+    monkeypatch.setattr(config, 'enabled', False)
+    assert h.run('manual test', manual=True) == RESUMED
+    assert config.enabled is False and config.routine.index == 5 and h.reentries == 0

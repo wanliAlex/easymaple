@@ -2,9 +2,10 @@
 
 import math
 import time
+from contextlib import nullcontext
 import cv2
 from src.easymaple.common import config, settings, utils
-from src.easymaple.common.vkeys import click, key_down, key_up, press
+from src.easymaple.common.vkeys import allow_keys, click, input_allowed, key_down, key_up, press
 from src.easymaple.detection import buff_sequence
 
 
@@ -79,25 +80,50 @@ class Component:
         currently not applied ... Please select the buff effect range") is
         answered with 'Use Unapplied Buffs' instead: Esc there means Cancel,
         and the missing buffs would stay off. Esc only if clicking fails.
+
+        Also while a Q-World re-entry has paused the routine: see
+        :func:`_popup_input`.
         """
-        gray = _capture_gray()
-        if gray is None:
-            return
-        if _use_unapplied_buffs(gray):
-            return
-        gray = _capture_gray()
-        if gray is None:
-            return
-        for idx, template in enumerate(BUFF_ACTIVE_POPUP_TEMPLATES):
-            try:
-                result = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
-                score = float(result.max())
-            except cv2.error:
-                continue
-            if score >= threshold:
-                print(f'[~] Buff-active popup tpl{idx} detected (score={score:.3f}); pressing Esc')
-                press('esc', 1)
+        with _popup_input():
+            gray = _capture_gray()
+            if gray is None:
                 return
+            if _use_unapplied_buffs(gray):
+                return
+            gray = _capture_gray()
+            if gray is None:
+                return
+            for idx, template in enumerate(BUFF_ACTIVE_POPUP_TEMPLATES):
+                try:
+                    result = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
+                    score = float(result.max())
+                except cv2.error:
+                    continue
+                if score >= threshold:
+                    if not input_allowed():
+                        print(f'[!] Buff-active popup tpl{idx} detected (score={score:.3f}), '
+                              f'but the bot is paused: Esc not sent')
+                        return
+                    print(f'[~] Buff-active popup tpl{idx} detected (score={score:.3f}); pressing Esc')
+                    press('esc', 1)
+                    return
+
+
+def _popup_input():
+    """Let this thread's popup clicks/Esc through while a Q-World re-entry
+    has paused the routine.
+
+    Q-World pauses (config.enabled False) the moment it sees the lobby, which
+    can fall between a buff key and its popup: vkeys then dropped every click
+    and the Esc, and Q-World walked to the portal with the Buff Sequence
+    dialog still open (2026-11-27). Q-World only drives the character once
+    the bot thread has parked, i.e. after this handler returns, so the two
+    never overlap. A user stop (F8, which also aborts Q-World) still wins.
+    """
+    qworld = getattr(config, 'qworld', None)
+    if qworld is not None and getattr(qworld, 'active', False) and not qworld._aborted():
+        return allow_keys()
+    return nullcontext()
 
 
 def _capture_gray():
@@ -112,7 +138,10 @@ def _capture_gray():
 
 
 # Clicks on the Buff Sequence dialog before giving up (then Esc = Cancel).
-BUFF_SEQUENCE_CLICKS = 2
+# The game sometimes misses a click, so each retry holds the button down
+# longer (the last hold repeats) until the dialog is gone.
+BUFF_SEQUENCE_CLICKS = 6
+BUFF_SEQUENCE_HOLDS_S = (0.1, 0.2, 0.3)
 BUFF_SEQUENCE_CLOSE_WAIT_S = 0.6
 
 
@@ -128,13 +157,28 @@ def _use_unapplied_buffs(gray):
         # dialog; the next auto-buff retries.
         print("[~] Buff Sequence dialog during a Lie Detector game; Esc instead of clicking")
         return False
+    if not input_allowed():
+        # vkeys would drop the clicks silently: say so rather than log clicks
+        # that never happen.
+        print(f"[!] Buff Sequence dialog (prompt {info['prompt']:.2f}), but the bot is paused: "
+              f"'Use Unapplied Buffs' not clicked")
+        return False
     for attempt in range(1, BUFF_SEQUENCE_CLICKS + 1):
+        # The retries take seconds: look again who the mouse belongs to.
+        if getattr(config, 'lie_detector_session', None) is not None:
+            print("[~] Lie Detector game started; Esc instead of more clicks")
+            return False
+        if _stopped_by_user():
+            print("[!] Bot stopped; leaving the Buff Sequence dialog alone")
+            return True
         window = getattr(config.capture, 'window', None) or {}
         screen = (window.get('left', 0) + point[0], window.get('top', 0) + point[1])
+        hold = BUFF_SEQUENCE_HOLDS_S[min(attempt, len(BUFF_SEQUENCE_HOLDS_S)) - 1]
         top = 'hidden' if info['top'] is None or not info['lined_up'] else f"{info['top']:.2f}"
         print(f"[~] Buff Sequence dialog (prompt {info['prompt']:.2f}, top {top}); "
-              f"clicking 'Use Unapplied Buffs' (attempt {attempt}/{BUFF_SEQUENCE_CLICKS})")
-        _click_screen(screen)
+              f"clicking 'Use Unapplied Buffs' for {hold:.1f} s "
+              f"(attempt {attempt}/{BUFF_SEQUENCE_CLICKS})")
+        _click_screen(screen, hold=hold)
         time.sleep(BUFF_SEQUENCE_CLOSE_WAIT_S)
         gray = _capture_gray()
         point, info = buff_sequence.find_unapplied_button(gray)
@@ -144,9 +188,18 @@ def _use_unapplied_buffs(gray):
     return False
 
 
-def _click_screen(position):
+def _stopped_by_user():
+    """The bot was stopped with F8, also when that aborted a Q-World re-entry
+    (allow_keys() would still let this thread's input through)."""
+    if config.enabled:
+        return False
+    return not input_allowed() or bool(getattr(getattr(config, 'qworld', None), '_user_abort', False))
+
+
+def _click_screen(position, hold=0.1):
     """Hover over POSITION (screen pixels) so the game registers the button,
-    click it, then put the cursor back where it was."""
+    click it with the button held down for HOLD s, then put the cursor back
+    where it was."""
     import win32api
     try:
         previous = win32api.GetCursorPos()
@@ -154,8 +207,8 @@ def _click_screen(position):
         previous = None
     win32api.SetCursorPos((int(position[0]), int(position[1])))
     time.sleep(0.15)
-    click((int(position[0]), int(position[1])))
-    time.sleep(0.1)
+    click((int(position[0]), int(position[1])), hold=hold)
+    time.sleep(0.2)
     if previous is not None:
         win32api.SetCursorPos(previous)
 

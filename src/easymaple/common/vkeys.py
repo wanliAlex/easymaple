@@ -284,7 +284,9 @@ def allow_keys():
         _override.depth -= 1
 
 
-def _input_allowed():
+def input_allowed():
+    """Whether vkeys sends input from this thread right now (otherwise the
+    gated functions drop it silently)."""
     return config.enabled or getattr(_override, 'depth', 0) > 0
 
 
@@ -292,7 +294,7 @@ def _if_input_allowed(function):
     """Like utils.run_if_enabled, but also honours allow_keys()."""
 
     def helper(*args, **kwargs):
-        if _input_allowed():
+        if input_allowed():
             return function(*args, **kwargs)
     return helper
 
@@ -362,11 +364,13 @@ def press(key, n=1, down_time=0.05, up_time=0.1, random=False):
 
 
 @_if_input_allowed
-def click(position, button='left'):
+def click(position, button='left', hold=0.0):
     """
     Simulate a mouse click with BUTTON at POSITION.
     :param position:    The (x, y) position at which to click.
     :param button:      Either the left or right mouse button.
+    :param hold:        Seconds to keep the button down. 0 sends down and up
+                        back to back, which the game sometimes misses.
     :return:            None
     """
 
@@ -381,4 +385,6 @@ def click(position, button='left'):
             up_event = win32con.MOUSEEVENTF_RIGHTUP
         win32api.SetCursorPos(position)
         win32api.mouse_event(down_event, position[0], position[1], 0, 0)
+        if hold > 0:
+            time.sleep(hold)
         win32api.mouse_event(up_event, position[0], position[1], 0, 0)

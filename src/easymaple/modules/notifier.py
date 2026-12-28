@@ -16,7 +16,7 @@ import requests
 from dotenv import load_dotenv, find_dotenv
 from src.easymaple.routine.components import Point
 from src.easymaple.modules import recorder
-from src.easymaple.modules.qworld import QWorldReentry
+from src.easymaple.modules.qworld import QWorldReentry, is_black_screen
 from src.easymaple.modules.lie_detector_player import (
     LieDetectorPlayer, LieDetectorSession, expected_box, motion_solver,
     preload_motion_solver, remember_box, save_trace)
@@ -255,7 +255,7 @@ class Notifier:
                         if seen == 'game':
                             # Long cooldown so the lingering banner / the same
                             # test can't re-trigger the handler.
-                            self.lie_detector_counter = -round(LIE_DETECTOR_COOLDOWN_S / NOTIFIER_LOOP_SLEEP_S)
+                            self._start_lie_detector_cooldown()
                         elif seen == 'notice':
                             # Farming through the prep notice: look again on
                             # the next loop, to catch the game the moment it opens.
@@ -280,7 +280,17 @@ class Notifier:
         if qworld is not None and (qworld.active or qworld.enabled()):
             # (active: a test re-entry from the GUI walking with the bot
             # briefly enabled - its portal black screen is not a white room)
-            return qworld.poll(gray)
+            acted = qworld.poll(gray)
+            phase = getattr(qworld, 'take_lie_detector', lambda: None)()
+            if phase is None:
+                return acted
+            # A Lie Detector interrupted the re-entry: play it, then go on
+            # (settle, walk or recalibrate) unless the bot has to stay paused.
+            self._start_lie_detector_cooldown()
+            self._handle_lie_detector(phase)
+            if config.enabled:
+                qworld.run('Lie Detector over')
+            return True
         height, width = gray.shape[:2]
         if np.count_nonzero(gray < 15) / height / width > self.room_change_threshold:
             for _ in range(5):
@@ -296,25 +306,47 @@ class Notifier:
         cooldown), 'notice' while the bot farms through the prep notice (the
         caller looks again on the next loop), else None.
         """
+        phase = self._lie_detector_phase(gray)
+        if phase not in (None, 'notice'):
+            self._handle_lie_detector(phase)
+            return 'game'
+        return phase
+
+    def _start_lie_detector_cooldown(self):
+        self.lie_detector_counter = -round(LIE_DETECTOR_COOLDOWN_S / NOTIFIER_LOOP_SLEEP_S)
+
+    def watch_lie_detector(self, gray):
+        """For a Q-World re-entry in progress (it blocks this thread): the
+        phase to handle now if GRAY shows that a game is starting, else None."""
+        if self.lie_detector_counter < 0:
+            return None             # just played one: its banner lingers
+        if is_black_screen(gray):
+            # A map change hides the notice; that is not the game opening.
+            if self._lie_detector_notice_at is not None:
+                self._lie_detector_notice_at = time.time()
+            return None
+        phase = self._lie_detector_phase(gray)
+        return None if phase == 'notice' else phase
+
+    def _lie_detector_phase(self, gray):
+        """The phase to handle now, 'notice' (a game is coming, nothing to do
+        yet), or None."""
         now = time.time()
         notice_at, self._lie_detector_notice_at = self._lie_detector_notice_at, None
         if utils.match_score(gray, LIE_DETECTOR_PROGRESS_TEMPLATE) >= LIE_DETECTOR_THRESHOLD:
-            self._handle_lie_detector("进行中")
-            return 'game'
+            return "进行中"
         if utils.match_score(gray, LIE_DETECTOR_PREP_TEMPLATE) >= LIE_DETECTOR_THRESHOLD:
             if not self._solver_waits_for_game():
                 # A human has to play (manual / shadow / no solver): alert
                 # now, the ~10 s notice is their head start.
-                self._handle_lie_detector("准备阶段")
-                return 'game'
+                return "准备阶段"
             if notice_at is None:
                 _console("测谎仪提示出现：继续挂机，游戏开始时再暂停并自动求解")
             self._lie_detector_notice_at = now
             return 'notice'
         if notice_at is not None and now - notice_at <= LIE_DETECTOR_NOTICE_GONE_S:
             # The notice just vanished: the game window is opening.
-            self._handle_lie_detector("开始")
-            return 'game'
+            return "开始"
         return None
 
     @staticmethod
@@ -380,7 +412,7 @@ class Notifier:
         session = LieDetectorSession(shadow, settings)
         config.lie_detector_session = session
         config.capture_fast = True      # frames ~2x as often until the game is over
-        self._start_iframe_guard(settings)
+        guard = self._start_iframe_guard(settings)
         try:
             result = LieDetectorPlayer(shadow=shadow, takeover=session.takeover_requested,
                                        expected_box=expected_box()).solve()
@@ -402,6 +434,8 @@ class Notifier:
         if passed:
             banner = "看到 SUCCESS" if result.get("success_seen") else "未见 SUCCESS 字样，但没有进小黑屋"
             _console(f"✅ 测谎仪通过（{banner}；{_solved_by(result)}），继续挂机")
+            if result.get("success_seen"):
+                self._cast_after_success(settings, guard)
             config.enabled = True
         elif result["outcome"] == "no_box":
             _console("测谎仪：未出现游戏窗口（可能误报），继续挂机")
@@ -454,6 +488,34 @@ class Notifier:
         thread = threading.Thread(target=run, daemon=True, name='lie-detector-guard')
         thread.start()
         return thread
+
+    @staticmethod
+    def _cast_after_success(settings, guard=None):
+        """Temporary (Q-World, erel_light): with the i-frame option on, run the
+        command book's optional LieDetectorHyper command (a hyper skill) once
+        the game was passed with the SUCCESS! banner seen.
+
+        Runs on this thread before the routine resumes, so its keys never mix
+        with the routine's; allow_keys() lets them through while
+        config.enabled is still False. The i-frame guard GUARD (a thread, or
+        None) is waited for first. Books without the command are skipped
+        silently.
+        """
+        if not settings.get('iframe'):
+            return
+        bot = getattr(config, 'bot', None)
+        book = getattr(bot, 'command_book', None) or {}
+        hyper = book.get('liedetectorhyper')
+        if hyper is None:
+            return
+        if guard is not None:
+            guard.join(5)
+        _console("测谎仪通过：释放超级技能（LieDetectorHyper）")
+        try:
+            with allow_keys():
+                hyper().main()
+        except Exception as e:
+            log.warning("Lie Detector hyper skill failed: %s", e)
 
     def _alert(self, name, volume=0.75):
         """

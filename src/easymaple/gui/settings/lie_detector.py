@@ -58,7 +58,7 @@ class LieDetector(LabelFrame):
         self.iframe_check.pack()
         tk.Label(
             row,
-            text="Runs the command book's LieDetectorGuard\n(erel_light: Del x3)",
+            text="Runs the command book's LieDetectorGuard\n(erel_light: Del x3; E x3 after SUCCESS)",
             fg='gray'
         ).pack()
         self._sync_state()

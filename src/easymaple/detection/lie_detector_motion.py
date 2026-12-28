@@ -181,6 +181,15 @@ class GridTracker:
         self.b = b / b.sum()
         self.pos = (float(seed_xy[0]), float(seed_xy[1]))
 
+    def spread(self, seconds):
+        """Widen the belief by how far the shape gets in ``seconds`` without
+        any evidence (a black screen)."""
+        if seconds <= 0:
+            return
+        sigma = SPREAD_1S * seconds ** SPREAD_POW / self.cell
+        b = cv2.GaussianBlur(self.b, (0, 0), sigma, borderType=cv2.BORDER_REFLECT)
+        self.b = b / b.sum()
+
     def step(self, ev, dt_scale=1.0):
         """Advance one frame with evidence map ``ev``; returns the position
         estimate in half-res pixels. ``dt_scale`` = time since the previous
@@ -396,6 +405,15 @@ BOX_AGREE_PX = 6          # detections within this of each other are the same bo
 BOX_LOCK_S = 0.15         # ... and must agree this long before the box is locked
 BOX_LOST_S = 0.5          # the locked box gone this long: it is gone (time, not
                           # frames: 15 frames is only 0.25 s at 60 Hz capture)
+BLACK_GRAY = 20           # the play-box area is black when BLACK_FRAC of it is darker than
+BLACK_FRAC = 0.95         # this: a map change (the jail room of a failed game is ~75% dark)
+BLACKOUT_MAX_S = 5.0      # a black screen up to this long does not end the game: when the
+                          # map's timer runs out mid-game the screen is black for ~1 s and
+                          # the same game goes on (2026-12-28 08:04). Longer: the box is gone
+RESUME_GAP_S = 0.25       # frames missing for longer than this: the reference frames from
+                          # before are useless, start the history afresh
+SPREAD_1S = 32.0          # half-res px (per axis, RMS) the shape covers in 1 s, growing as
+SPREAD_POW = 0.75         # t^0.75 (150 human games: 13 at 0.3 s, 32 at 1 s, 39 at 1.4 s, 65 at 3 s)
 MAX_RELOCKS = 3           # re-locks to a better box before START
 START_SPEED = 1.25        # half-res px/frame: the field has started panning
 START_CONFIRM = (5, 8)    # ... on >=5 of the last 8 non-duplicate frames
@@ -515,6 +533,10 @@ class MotionLieDetectorSolver:
     Frame ``t`` is scored once its reference frames up to ``t+4`` have
     arrived, so estimates are a few frames old; the output extrapolates them
     to the present with the tracker's smoothed velocity.
+
+    A black screen (a map change under the game) does not end it: frames
+    without the box are never used, the target holds, and once the picture is
+    back TRACK resumes around the last position (``BLACKOUT_MAX_S``).
     """
 
     BUF = 48
@@ -555,6 +577,10 @@ class MotionLieDetectorSolver:
         self.box = None
         self.inner = None
         self._miss_t0 = None       # when the locked box was first missing
+        self._black_t0 = None      # when the screen went black
+        self._missed = False       # frames without the box since the last good one
+        self._blind_since = None   # TRACK: last scored time before a gap, until scoring resumes
+        self._blob_time = None     # when the opaque shape was last seen
         self._cands = []           # (t, box) recent gate-passing detections
         self._relocks = 0
         self._clear_buffers()
@@ -643,11 +669,44 @@ class MotionLieDetectorSolver:
                 self._speed_hist = []
                 self._blob = None
         if not self._box_present(frame):
+            if self._is_black(frame):
+                if self._black_t0 is None:
+                    self._black_t0 = t
+                if t - self._black_t0 <= BLACKOUT_MAX_S:
+                    self._miss_t0 = t      # what comes next gets the full BOX_LOST_S
+                    return True
             if self._miss_t0 is None:
                 self._miss_t0 = t
             return t - self._miss_t0 <= BOX_LOST_S
-        self._miss_t0 = None
+        self._miss_t0 = self._black_t0 = None
         return True
+
+    def _is_black(self, frame):
+        x, y, w, h = self.box
+        g = cv2.cvtColor(np.ascontiguousarray(frame[y:y + h:4, x:x + w:4]), cv2.COLOR_BGR2GRAY)
+        return float((g < BLACK_GRAY).mean()) > BLACK_FRAC
+
+    def _resume(self, t_now):
+        """The box is back after frames without it. After a real gap (not a
+        frame or two) the old frames cannot serve as references any more; the
+        tracker, and what it learned about the clutter, stay."""
+        self._missed = False
+        if self._T < 0 or t_now - self._times[self._T] <= RESUME_GAP_S:
+            return
+        log.info("MotionLieDetectorSolver: box back after %.1f s in %s", t_now - self._times[self._T], self.state)
+        clutter = self._clutter
+        self._clear_buffers()
+        self._clutter = clutter
+        self._speed_hist = []
+        if self.state == "TRACK":
+            self._next_t = 0
+            if self._blind_since is None:
+                self._blind_since = self._scored_time
+            # hold the target (no extrapolation) until frames are scored again
+            self._scored_time = self._est_time = self._est_prev = self._est_t = None
+            self._vel = np.zeros(2)
+        else:
+            self._blind_since = self._blob_time
 
     def _box_present(self, frame):
         from src.easymaple.detection.lie_detector_solver import BOX_HSV_LO, BOX_HSV_HI
@@ -784,6 +843,13 @@ class MotionLieDetectorSolver:
             return None
         if self.state == "WAIT":
             self.state = "ACQUIRE"
+        if self._miss_t0 is not None:
+            # Not the field (a black or fading screen, something in front of
+            # it): scoring it would only pull the tracker off the shape.
+            self._missed = True
+            return self.last_target
+        if self._missed:
+            self._resume(t_now)
         crop = self._crop(frame_bgr)
         T = self._push(crop, cursor_xy, t_now)
 
@@ -791,6 +857,8 @@ class MotionLieDetectorSolver:
             blob, _ = _bright_blob(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY))
             if blob is not None:
                 self._blob = (blob[0] / SCALE, blob[1] / SCALE)
+                self._blob_time = t_now
+                self._blind_since = None
                 self.last_target = self._to_frame(self._blob)
             moving = sum(s > START_SPEED for s in self._speed_hist)
             if moving >= START_CONFIRM[0] and self._blob is not None:
@@ -826,6 +894,9 @@ class MotionLieDetectorSolver:
                 continue
             steps = 1.0 if self._scored_time is None else \
                 max(self._times[t] - self._scored_time, 1e-3) / FRAME_DT
+            if self._blind_since is not None:
+                self.tracker.spread(self._times[t] - self._blind_since)
+                self._blind_since = None
             p = np.array(self.tracker.step(self._score(t, refs), dt_scale=max(steps, 1.0)))
             if self._est_prev is not None:
                 self._vel = 0.7 * self._vel + 0.3 * (p - self._est_prev) / max(steps, 0.5)

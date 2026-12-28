@@ -130,7 +130,7 @@ def test_header_without_prompt_is_not_the_dialog():
 @pytest.fixture
 def popup_env(monkeypatch):
     frames = []
-    clicks, keys = [], []
+    clicks, keys, holds = [], [], []
     capture = SimpleNamespace(frame=None, window={'left': 100, 'top': 50})
 
     def next_frame():
@@ -139,11 +139,13 @@ def popup_env(monkeypatch):
         else:
             capture.frame = frames[0]
 
-    def on_click(position):
+    def on_click(position, hold=None):
         clicks.append(position)
+        holds.append(hold)
         next_frame()                    # the game reacts to the click
 
     monkeypatch.setattr(config, 'capture', capture)
+    monkeypatch.setattr(config, 'enabled', True)        # the routine is running (pressed the buff)
     monkeypatch.setattr(components, '_click_screen', on_click)
     monkeypatch.setattr(components, 'press', lambda key, *a, **k: keys.append(key))
     monkeypatch.setattr(components, 'BUFF_SEQUENCE_CLOSE_WAIT_S', 0)
@@ -151,6 +153,7 @@ def popup_env(monkeypatch):
     def start(*sequence):
         frames[:] = list(sequence)
         next_frame()
+    start.holds = holds                 # the hold time of each click
     return start, clicks, keys
 
 
@@ -163,12 +166,36 @@ def test_clicks_use_unapplied_buffs_instead_of_esc(popup_env):
     assert keys == [], 'Esc would Cancel the dialog'
 
 
+def test_keeps_clicking_longer_until_the_dialog_closes(popup_env):
+    """Live (2026-11-27): a click is sometimes not registered and the dialog
+    stays. Click again, holding the button longer, until it is gone."""
+    start, clicks, keys = popup_env
+    start(frame_with(), frame_with(), frame_with(), frame_with(), background())  # closes on click 4
+    components.Component().dismiss_buff_active_popup()
+    assert len(clicks) == 4
+    assert start.holds == [0.1, 0.2, 0.3, 0.3], 'each retry holds the button longer'
+    assert keys == [], 'no Esc (= Cancel) once a click worked'
+
+
 def test_falls_back_to_esc_when_the_click_does_not_close_it(popup_env):
     start, clicks, keys = popup_env
     start(frame_with())                 # stays open whatever we click
     components.Component().dismiss_buff_active_popup()
-    assert len(clicks) == components.BUFF_SEQUENCE_CLICKS
+    assert len(clicks) == components.BUFF_SEQUENCE_CLICKS >= 5
     assert keys == ['esc'], 'previous behaviour as the last resort'
+
+
+def test_click_holds_the_mouse_button_down(monkeypatch):
+    from src.easymaple.common import vkeys
+    events = []
+    monkeypatch.setattr(config, 'enabled', True)
+    monkeypatch.setattr(vkeys.win32api, 'SetCursorPos', lambda pos: events.append(('move', pos)))
+    monkeypatch.setattr(vkeys.win32api, 'mouse_event',
+                        lambda event, x, y, *a: events.append(('down' if event == vkeys.win32con.MOUSEEVENTF_LEFTDOWN
+                                                               else 'up', (x, y))))
+    monkeypatch.setattr(vkeys.time, 'sleep', lambda s: events.append(('sleep', s)))
+    vkeys.click((10, 20), hold=0.2)
+    assert events == [('move', (10, 20)), ('down', (10, 20)), ('sleep', 0.2), ('up', (10, 20))]
 
 
 def test_no_click_while_a_lie_detector_game_owns_the_mouse(popup_env, monkeypatch):
@@ -196,3 +223,115 @@ def test_nothing_on_screen_does_nothing(popup_env):
     start(background())
     components.Component().dismiss_buff_active_popup()
     assert clicks == [] and keys == []
+
+
+#################################
+#   Paused routine (Q-World)    #
+#################################
+@pytest.fixture
+def real_input(monkeypatch):
+    """dismiss_buff_active_popup through the REAL vkeys click/press (and
+    their pause gate), down to fake win32api mouse events and keyboard."""
+    from src.easymaple.common import vkeys
+    frames, sent = [], []
+    capture = SimpleNamespace(frame=None, window={'left': 100, 'top': 50})
+
+    def advance():
+        capture.frame = frames.pop(0) if len(frames) > 1 else frames[0]
+
+    def mouse_event(event, x, y, *a):
+        if event == vkeys.win32con.MOUSEEVENTF_LEFTUP:
+            sent.append(('click', (x, y)))
+            advance()                   # the game reacts to the click
+
+    names = {v: k for k, v in vkeys.KEY_MAP.items()}
+    monkeypatch.setattr(vkeys, 'keyboard', SimpleNamespace(
+        press=lambda key: sent.append(('key', names.get(key, key))), release=lambda key: None))
+    monkeypatch.setattr(vkeys.win32api, 'GetCursorPos', lambda: (0, 0))
+    monkeypatch.setattr(vkeys.win32api, 'SetCursorPos', lambda pos: None)
+    monkeypatch.setattr(vkeys.win32api, 'mouse_event', mouse_event)
+    monkeypatch.setattr(components.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(config, 'capture', capture)
+    monkeypatch.setattr(config, 'lie_detector_session', None, raising=False)
+
+    def start(*sequence, enabled=True, qworld=None):
+        monkeypatch.setattr(config, 'enabled', enabled)
+        monkeypatch.setattr(config, 'qworld', qworld, raising=False)
+        frames[:] = list(sequence)
+        advance()
+    return start, sent
+
+
+def qworld_paused(aborted=False):
+    return SimpleNamespace(active=True, _aborted=lambda: aborted)
+
+
+def test_clicks_while_qworld_pauses_the_routine(real_input):
+    """Live (2026-11-27): Q-World saw the lobby and paused the routine
+    (config.enabled False) right after the buff key opened the dialog. vkeys
+    then dropped all 6 clicks and the Esc, and Q-World walked to the portal
+    with the dialog open. Q-World only drives once the bot thread has
+    parked, so this thread's popup input must get through."""
+    from src.easymaple.common import vkeys
+    start, sent = real_input
+    start(frame_with(), background(), enabled=False, qworld=qworld_paused())
+    components.Component().dismiss_buff_active_popup()
+    assert [kind for kind, _ in sent] == ['click'], 'one real click closes it; no Esc'
+    assert_near(sent[0][1], (100 + BUTTON[0], 50 + BUTTON[1]))
+    assert not vkeys.input_allowed(), 'the routine stays paused afterwards'
+
+
+def test_esc_fallback_gets_through_during_a_qworld_pause(real_input):
+    start, sent = real_input
+    start(frame_with(), enabled=False, qworld=qworld_paused())     # never closes
+    components.Component().dismiss_buff_active_popup()
+    assert sent.count(('key', 'esc')) == 1
+    assert len([s for s in sent if s[0] == 'click']) == components.BUFF_SEQUENCE_CLICKS
+
+
+@pytest.mark.parametrize('qworld', [None, qworld_paused(aborted=True)], ids=['F8', 'F8 during Q-World'])
+def test_user_pause_sends_nothing_and_says_so(real_input, capsys, qworld):
+    """Stopped by the user: hands off the mouse - but say so instead of
+    printing six 'clicking' lines for clicks that are never sent."""
+    start, sent = real_input
+    start(frame_with(), enabled=False, qworld=qworld)
+    components.Component().dismiss_buff_active_popup()
+    out = capsys.readouterr().out
+    assert sent == []
+    assert 'paused' in out and 'attempt' not in out
+
+
+def test_running_bot_unchanged(real_input):
+    start, sent = real_input
+    start(frame_with(), background(), enabled=True)
+    components.Component().dismiss_buff_active_popup()
+    assert [kind for kind, _ in sent] == ['click']
+
+
+@pytest.mark.parametrize('who', ['lie detector', 'F8', 'F8 during Q-World'])
+def test_retries_stop_when_someone_else_needs_the_mouse(real_input, monkeypatch, who):
+    """The retries take up to ~7 s: a Lie Detector game or an F8 in the middle
+    of them must end them, cursor moves included."""
+    from src.easymaple.common import vkeys
+    start, sent = real_input
+    in_qworld = who == 'F8 during Q-World'
+    qworld = SimpleNamespace(active=True, _aborted=lambda: False, _user_abort=False) if in_qworld else None
+    start(frame_with(), enabled=not in_qworld, qworld=qworld)       # never closes
+    moves = []
+    monkeypatch.setattr(vkeys.win32api, 'SetCursorPos', moves.append)
+
+    def sleep(seconds):
+        if seconds != components.BUFF_SEQUENCE_CLOSE_WAIT_S or moves[-1] == 'stop':
+            return
+        moves.append('stop')                                        # after the first click
+        if who == 'lie detector':
+            config.lie_detector_session = object()
+        else:
+            config.enabled = False
+        if in_qworld:
+            qworld.active, qworld._user_abort = False, True
+    monkeypatch.setattr(components.time, 'sleep', sleep)
+    components.Component().dismiss_buff_active_popup()
+    assert len([s for s in sent if s[0] == 'click']) == 1
+    assert moves[-1] == 'stop', 'the cursor is left alone'
+    assert (('key', 'esc') in sent) == (who == 'lie detector')
