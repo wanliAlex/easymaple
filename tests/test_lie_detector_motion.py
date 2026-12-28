@@ -435,3 +435,110 @@ def test_refine_box_trims_the_dialog_header():
     real = (147, 145, 746, 496)
     fr = _box_frame(field, (100, 100), real)
     assert LM.refine_box(fr, (158, 126, 735, 467)) == real
+
+
+# --- black screen in the middle of a game (2026-12-28 08:04) ----------------
+def _blackout_game(black_s, black_at=60, after=60, start=30, aftermath=None):
+    """(t, frame) at 30 fps: countdown, the field pans from frame ``start``, and
+    the map changes at frame ``black_at``: the screen (play-box included) fades
+    out over 5 frames, stays black ``black_s`` s, and comes back with the field
+    still panning (or with ``aftermath`` on screen: the game was over)."""
+    field = _field()
+    n_black = round(black_s * 30)
+    fade = [0.66, 0.55, 0.34, 0.24, 0.13]
+    for k in range(black_at + len(fade) + n_black + after):
+        c = min(max(0, k - start), 185)        # (the synthetic field is finite)
+        fr = _frame(field, (100 + 2 * c, 100 + c), (365, 260) if c == 0 else None)
+        j = k - black_at
+        if 0 <= j < len(fade):
+            fr = (fr * fade[j]).astype(np.uint8)
+        elif len(fade) <= j < len(fade) + n_black:
+            fr = np.zeros_like(fr)
+        elif j >= 0 and aftermath is not None:
+            fr = aftermath
+        yield k / 30.0, fr
+
+
+def _tracking_solver(monkeypatch, shape):
+    """A solver whose evidence is a clean bump at ``shape(t)`` (half-res px)."""
+    pytest.importorskip("torch")
+    solver = LM.MotionLieDetectorSolver(net=LM.make_net(4).eval(), device="cpu")
+    scored = []
+
+    def score(t, refs):
+        now = solver._times[t]
+        assert all(solver._frames[k].mean() > 80 for k in [t, *refs]), "a dark frame was scored"
+        assert np.diff([solver._times[k] for k in [*refs, t]]).max() < 0.3 or now < 60 / 30.0, \
+            "references from before the black screen"
+        scored.append(now)
+        h, w = solver._frames[t].shape[:2]
+        x, y = shape(now)
+        return _bump((h // LM.GRID, w // LM.GRID), x / LM.GRID, y / LM.GRID)
+
+    monkeypatch.setattr(solver, "_score", score)
+    return solver, scored
+
+
+def _bump_shape(t):
+    return 175.0 + 25.0 * max(0.0, t - 1.0), 122.0     # keeps moving while the screen is black
+
+
+@pytest.mark.parametrize("black_s", [0.3, 1.0, 3.0])
+def test_tracking_resumes_after_a_black_screen(monkeypatch, black_s):
+    """The map timer ran out mid-game: ~1 s of black screen, then the same game
+    goes on. The solver dropped the box after 0.5 s and then waited at the box
+    centre for an opaque shape that only the start of a game shows."""
+    solver, scored = _tracking_solver(monkeypatch, _bump_shape)
+    states, held = [], []
+    for t, fr in _blackout_game(black_s):
+        target = solver.process(fr, cursor_xy=None, t=t)
+        states.append(solver.state)
+        if fr.max() == 0:
+            held.append(target)
+    t0 = states.index("TRACK")
+    assert t0 < 60 and set(states[t0:]) == {"TRACK"}
+    assert len(set(held)) == 1 and held[0] is not None, "the cursor holds still while the screen is black"
+    back = 65 / 30.0 + black_s
+    assert min(s for s in scored if s > 65 / 30.0) < back + 0.5, "scoring resumes promptly"
+    x, y = _bump_shape(t)
+    assert np.hypot(*np.subtract(target, solver._to_frame((x, y)))) < 20
+
+
+def test_the_search_widens_with_the_length_of_the_black_screen():
+    tr = LM.GridTracker((224, 360), (180, 112))
+    peak = tr.b.max()
+    tr.spread(0.0)
+    assert tr.b.max() == pytest.approx(peak)
+    tr.spread(1.0)
+    assert tr.b.sum() == pytest.approx(1.0)
+    gx = np.mgrid[:tr.h, :tr.w][1]
+    sd = np.sqrt((tr.b * (gx - 90.0) ** 2).sum()) * tr.cell
+    assert 28 < sd < 40                    # what the shape covers in 1 s
+
+
+def test_a_black_screen_during_the_countdown_does_not_lose_the_start(monkeypatch):
+    """START falls inside the black screen: the shape has faded by the time
+    the picture is back, so tracking starts from where it was last seen."""
+    solver, _ = _tracking_solver(monkeypatch, _bump_shape)
+    for t, fr in _blackout_game(1.0, black_at=20):
+        target = solver.process(fr, t=t)
+    assert solver.state == "TRACK"
+    assert np.hypot(*np.subtract(target, solver._to_frame(_bump_shape(t)))) < 20
+
+
+def test_the_jail_room_after_a_black_screen_still_ends_the_game(monkeypatch):
+    """A failed game goes black for ~1 s too, then shows the jail room (dark,
+    but not black: ~75%). That is the end of the game."""
+    jail = np.zeros((FRAME_H, FRAME_W, 3), np.uint8)
+    jail[300:500, 300:700] = 90
+    solver, _ = _tracking_solver(monkeypatch, _bump_shape)
+    for t, fr in _blackout_game(1.0, aftermath=jail, after=20):
+        solver.process(fr, t=t)
+    assert solver.state == "WAIT" and solver.box is None
+
+
+def test_a_screen_that_stays_black_ends_the_game(monkeypatch):
+    solver, _ = _tracking_solver(monkeypatch, _bump_shape)
+    for t, fr in _blackout_game(LM.BLACKOUT_MAX_S + 1.0, after=0):
+        solver.process(fr, t=t)
+    assert solver.state == "WAIT"
